@@ -19,30 +19,145 @@ BASE = Path(__file__).parent
 REFERENCE_PATH = Path(os.getenv("REFERENCE_PAYLOAD") or BASE / "reference_payload.json")
 MAX_ATTEMPTS = 3
 CMS_BASE = "https://cms.techcaddmohali.com"
-HEADERS_FILE = Path(os.getenv("CMS_HEADERS_FILE") or BASE / "cms_headers.txt")
-
-
-
-
-def cms_headers(referer, *, json_request=True, full_browser=False):
-    """Build CMS request headers from one shared configuration."""
-    headers = {
-            'accept': '*/*',
-            'accept-language': 'en-US,en;q=0.9',
-            'origin': 'https://cms.techcaddmohali.com',
-            'priority': 'u=1, i',
-            'referer': 'https://cms.techcaddmohali.com/',
-            'sec-ch-ua': '"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"',
-         
-            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
-            'Cookie': '_ga=GA1.1.1993469050.1795078505; _clck=1pfe81f%5E2%5Egbg%5E0%5E2514; _ga_9Z3DEFNXKL=GS2.1.s1795595839$o12$g1$t1795595901$j60$l0$h0; techcadd_session=s%3Af17c638e-c543-476b-a034-31d7196f0171.7aoZMLQlidp2A1g%2F3I5Z4V16NrUzs6QJE%2BDZoL5SdeE',
-            }
-    
-    return headers
-
+# Shared CMS authentication: one service, one CMS account, one worker.
+import hmac
+import secrets
+from threading import RLock
+from urllib.parse import urlsplit
+from flask import Response, redirect, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_SECURE=os.getenv("RENDER") == "true")
+if os.getenv("RENDER") == "true":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
+
+_cms_lock = RLock()
+_cms_session = requests.Session()
+_cms_credentials = (os.getenv("CMS_IDENTIFIER", ""), os.getenv("CMS_PASSWORD", ""))
+_cms_ready = False
+
+
+def cms_headers(referer, *, json_request=True, full_browser=False):
+    headers = {"Accept": "application/json", "Origin": CMS_BASE,
+               "Referer": CMS_BASE + "/" + referer.lstrip("/"),
+               "User-Agent": "techcadd-cms-automation/1.0"}
+    if json_request:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _login_cms(identifier, password):
+    global _cms_session, _cms_credentials, _cms_ready
+    candidate = requests.Session()
+    try:
+        r = candidate.post(CMS_BASE + "/api/auth/login",
+                           json={"identifier": identifier, "password": password},
+                           headers=cms_headers("/login"), timeout=30, allow_redirects=False)
+        if not 200 <= r.status_code < 300:
+            raise requests.RequestException("CMS login rejected.")
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if isinstance(body, dict) and body.get("success") is False:
+            raise requests.RequestException("CMS login rejected.")
+        if not any(c.name == "techcadd_session" and not c.is_expired() for c in candidate.cookies):
+            token = body.get("token") if isinstance(body, dict) else None
+            if not isinstance(token, str) or not token:
+                raise requests.RequestException("CMS did not return a session cookie or token.")
+            candidate.headers["Authorization"] = "Bearer " + token
+        # Verify credentials without returning private category data to the browser.
+        check = candidate.get(CMS_BASE + "/api/categories", params={"page": 1, "pageSize": 1},
+                              headers=cms_headers("/courses", json_request=False), timeout=30,
+                              allow_redirects=False)
+        if not 200 <= check.status_code < 300:
+            raise requests.RequestException("CMS session verification failed.")
+        check.json()
+    except Exception:
+        candidate.close()
+        raise requests.RequestException("CMS authentication failed. Check credentials and CMS availability.") from None
+    _cms_session.close()
+    _cms_session = candidate
+    _cms_credentials = (identifier, password)
+    _cms_ready = True
+
+
+def cms_request(method, url, **kwargs):
+    global _cms_ready
+    target, base = urlsplit(url), urlsplit(CMS_BASE)
+    if (target.scheme, target.netloc) != (base.scheme, base.netloc) or not target.path.startswith("/api/"):
+        raise requests.RequestException("Unexpected CMS destination.")
+    kwargs["allow_redirects"] = False
+    with _cms_lock:
+        if not _cms_ready:
+            if not all(_cms_credentials):
+                raise requests.RequestException("CMS login required. Open /login first.")
+            _login_cms(*_cms_credentials)
+        response = _cms_session.request(method, url, **kwargs)
+        if response.status_code in (401, 403):
+            _cms_ready = False
+            if method.upper() == "GET":
+                _login_cms(*_cms_credentials)
+                return _cms_session.request(method, url, **kwargs)
+            # Do not automatically replay writes: avoid duplicate content/uploads.
+            raise requests.RequestException("CMS authorization rejected. Open /login to refresh, verify CMS, then retry manually.")
+        return response
+
+
+def cms_post(url, **kwargs):
+    return cms_request("POST", url, **kwargs)
+
+
+@app.before_request
+def protect_dashboard():
+    # Separate dashboard access from CMS credentials; fail closed if not configured.
+    user = os.getenv("DASHBOARD_USERNAME", "admin")
+    password = os.getenv("DASHBOARD_PASSWORD", "")
+    if not password:
+        return "Configure DASHBOARD_PASSWORD before using this service.", 503
+    auth = request.authorization
+    if not auth or auth.type != "basic" or not hmac.compare_digest((auth.username or "").encode(), user.encode()) or not hmac.compare_digest((auth.password or "").encode(), password.encode()):
+        return Response("Dashboard authentication required.", 401, {"WWW-Authenticate": 'Basic realm="techcadd CMS"'})
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        # Browser sends Origin on POST; fail closed for missing or foreign origins.
+        if request.headers.get("Origin", "").rstrip("/") != request.host_url.rstrip("/"):
+            return jsonify(success=False, error="Invalid request origin."), 403
+
+
+@app.route("/login", methods=["GET", "POST"])
+def cms_login_page():
+    message = ""
+    if request.method == "POST":
+        if not hmac.compare_digest(request.form.get("csrf", ""), session.get("cms_csrf", "missing")):
+            return "Invalid login form token.", 403
+        identifier = request.form.get("identifier", "").strip()
+        password = request.form.get("password", "")
+        try:
+            with _cms_lock:
+                _login_cms(identifier, password)
+            message = "CMS login verified. All CMS routes now use the refreshed session."
+        except requests.RequestException as exc:
+            message = str(exc)
+    session["cms_csrf"] = secrets.token_urlsafe(32)
+    return render_template("cms_login.html", message=message, connected=_cms_ready,
+                           csrf=session["cms_csrf"])
+
+
+@app.get("/cms-status")
+def cms_status():
+    with _cms_lock:
+        try:
+            r = cms_request("GET", CMS_BASE + "/api/categories", params={"page":1,"pageSize":1},
+                            headers=cms_headers("/courses", json_request=False), timeout=30)
+            r.raise_for_status()
+            r.json()
+            return jsonify(success=True, connected=True)
+        except (requests.RequestException, ValueError):
+            return jsonify(success=False, connected=False, error="CMS connection not verified. Open /login."), 502
+
 # --------------------------------------------------------------------------
 # LLM
 # --------------------------------------------------------------------------
@@ -547,7 +662,7 @@ def publish():
     url = os.getenv("CMS_API_URL", "https://cms.techcaddmohali.com/api/courses")
     headers = cms_headers('/courses/new', json_request=True, full_browser=True)
     try:
-        r = requests.post(url, headers=headers, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=60)
+        r = cms_post(url, headers=headers, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=60)
         try:
             body = r.json()
         except ValueError:
@@ -605,9 +720,9 @@ def upload_image():
             f = open(path, "rb")
             opened.append(f)
             files.append(("files", (os.path.basename(path), f, "image/png")))
-        response = requests.post(url, headers=image_upload_headers, files=files, timeout=120)
+        response = cms_post(url, headers=image_upload_headers, files=files, timeout=120)
         print(response.status_code)
-        print(response.text)
+        # CMS response is not logged to avoid exposing sensitive data.
         image_data = response.json()[0]
         res = {
             "thumbnailId1": image_data['id'],
@@ -722,14 +837,14 @@ def publish_page():
     url = "https://cms.techcaddmohali.com/api/pages"
     headers = cms_headers('/pages/new', json_request=True, full_browser=False)
     try:
-        response = requests.post(
+        response = cms_post(
             url,
             headers=headers,
             json=payload,
             timeout=120
         )
         print("CMS Status:", response.status_code)
-        print("CMS Response:", response.text)
+        # CMS response is not logged.
         try:
             result = response.json()
         except ValueError:
@@ -866,7 +981,7 @@ def publish_blog():
         cover.update(width=creds['width'], height=creds['height'])
         if not all(isinstance(payload.get(k), str) and payload[k].strip() for k in ('title', 'slug', 'body', 'excerpt')):
             raise ValueError('Title, slug, body and excerpt are required.')
-        response = requests.post(BLOG_CMS + '/api/blogs',
+        response = cms_post(BLOG_CMS + '/api/blogs',
                                  headers=blog_headers('/blogs/new', True),
                                  json=payload, timeout=120)
         return jsonify(success=response.ok, status=response.status_code,
@@ -957,7 +1072,7 @@ def publish_faq():
         return jsonify(success=False, error=str(exc)), 400
     headers = cms_headers('/faqs/new', json_request=True, full_browser=False)
     try:
-        response = requests.post(FAQ_API_URL, headers=headers, json=payload, timeout=60, allow_redirects=False)
+        response = cms_post(FAQ_API_URL, headers=headers, json=payload, timeout=60, allow_redirects=False)
         try:
             result = response.json()
         except ValueError:
@@ -970,4 +1085,4 @@ def publish_faq():
 # Application entry point
 # ------------------------------------------------------------------------
 if __name__ == "__main__":
-    app.run(debug=False, port=5000, threaded=True)
+    app.run(host="0.0.0.0", debug=False, port=int(os.getenv("PORT", "5000")), threaded=True)
